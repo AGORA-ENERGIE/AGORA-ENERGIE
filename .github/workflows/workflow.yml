@@ -47,6 +47,7 @@ jobs:
         with:
           name: rapports-tests
           path: target/surefire-reports/
+          if-no-files-found: ignore
 
   sonar:
     name: Analyse SonarQube
@@ -68,12 +69,9 @@ jobs:
         with:
           path: ~/.sonar/cache
           key: ${{ runner.os }}-sonar
-
+          restore-keys: ${{ runner.os }}-sonar
+      
       - name: Build, tests, couverture et analyse
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
-        run: >
-          mvn -B verify sonar:sonar
-          -Dsonar.projectKey=agora-energie
-          -Dsonar.projectName="Agora Energie"
+        run: mvn -B verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar

@@ -2,7 +2,7 @@ name: Workflow
 
 on:
   push:
-    branches: [ main, dev, feat, fix ]
+    branches: [ main, dev, 'feature/**', 'feat/**', 'bug/**' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:

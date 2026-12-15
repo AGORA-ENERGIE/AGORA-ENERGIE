@@ -9,3 +9,7 @@ IRVING: EnergyMarket, Offer, Transaction, TransactionStatus, PricingStrategy, Fi
 HAMZA: Negotiable, Producer, Consumer, Storable, Controllable, Equipment, ProductionUnit, StorageUnit, LoadUnit, LoadProductionUnit.
 
 GUSTAVO : SolarPanel, WindTurbine, HomeBattery, ElectricVehicleV2G, ProgrammableAppliance, WashingMachine, WaterHeater, CommunityManager, CLI
+
+## Prérequis
+Maven doit utiliser Java 21. Vérifier avec `mvn -v`.
+Si une autre version s'affiche : export JAVA_HOME=<chemin vers votre JDK 21>

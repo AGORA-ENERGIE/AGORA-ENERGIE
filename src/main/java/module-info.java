@@ -12,4 +12,15 @@ module fr.ensta.agoraenergie {
 
     opens fr.ensta.agoraenergie to javafx.fxml;
     exports fr.ensta.agoraenergie;
+
+    // Module Energy Market : API publique (aucune dépendance JavaFX dans ces paquetages)
+    exports fr.ensta.agoraenergie.market.service;
+    exports fr.ensta.agoraenergie.market.dto;
+    exports fr.ensta.agoraenergie.market.model;
+    exports fr.ensta.agoraenergie.market.ports;
+    exports fr.ensta.agoraenergie.market.pricing;
+    exports fr.ensta.agoraenergie.market.exception;
+    exports fr.ensta.agoraenergie.market.core;
+    exports fr.ensta.agoraenergie.market.persistence;
+    exports fr.ensta.agoraenergie.integration.adapters;
 }

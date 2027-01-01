@@ -15,7 +15,7 @@ public abstract class Equipment {
     /**
      * Human-readable equipment label.
      */
-    protected final String name;
+    private final String name;
 
     /**
      * Flag indicating whether this equipment is currently enabled.

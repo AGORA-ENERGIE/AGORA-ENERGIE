@@ -12,4 +12,7 @@ module fr.ensta.agoraenergie {
 
     opens fr.ensta.agoraenergie to javafx.fxml;
     exports fr.ensta.agoraenergie;
+    exports fr.ensta.agoraenergie.model.contract;
+    exports fr.ensta.agoraenergie.model.network;
+    exports fr.ensta.agoraenergie.model.member;
 }

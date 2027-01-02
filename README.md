@@ -12,4 +12,10 @@ GUSTAVO : SolarPanel, WindTurbine, HomeBattery, ElectricVehicleV2G, Programmable
 
 ## Prérequis
 Maven doit utiliser Java 21. Vérifier avec `mvn -v`.
-Si une autre version s'affiche : export JAVA_HOME=<chemin vers votre JDK 21>
+Si une autre version s'affiche : `export JAVA_HOME=<chemin vers votre JDK 21>`
+
+## Documentation
+
+- [Module Energy Market](docs/energy-market/README.md) : fonctionnement, persistance, choix techniques
+- [Connecter les autres modules au marché](docs/energy-market/INTEGRATION.md)
+- [Brancher une interface JavaFX](docs/energy-market/JAVAFX.md)

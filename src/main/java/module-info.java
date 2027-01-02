@@ -12,6 +12,8 @@ module fr.ensta.agoraenergie {
 
     opens fr.ensta.agoraenergie to javafx.fxml;
     exports fr.ensta.agoraenergie;
+
+    // Core domain model, equipment hierarchy, simulation & CLI
     exports fr.ensta.agoraenergie.model.interfaces;
     exports fr.ensta.agoraenergie.model.equipment;
     exports fr.ensta.agoraenergie.model.member;
@@ -21,4 +23,15 @@ module fr.ensta.agoraenergie {
     exports fr.ensta.agoraenergie.model.exception;
     exports fr.ensta.agoraenergie.service;
     exports fr.ensta.agoraenergie.cli;
+
+    // Energy Market module & hexagonal integration adapters
+    exports fr.ensta.agoraenergie.market.service;
+    exports fr.ensta.agoraenergie.market.dto;
+    exports fr.ensta.agoraenergie.market.model;
+    exports fr.ensta.agoraenergie.market.ports;
+    exports fr.ensta.agoraenergie.market.pricing;
+    exports fr.ensta.agoraenergie.market.exception;
+    exports fr.ensta.agoraenergie.market.core;
+    exports fr.ensta.agoraenergie.market.persistence;
+    exports fr.ensta.agoraenergie.integration.adapters;
 }

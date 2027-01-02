@@ -1,6 +1,5 @@
 package fr.ensta.agoraenergie.cli;
 
-import fr.ensta.agoraenergie.model.market.EnergyMarket;
 import fr.ensta.agoraenergie.model.network.NetworkZone;
 import fr.ensta.agoraenergie.service.CommunityManager;
 import org.junit.jupiter.api.BeforeEach;
@@ -22,14 +21,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CLITest {
 
     private NetworkZone zone;
-    private EnergyMarket market;
     private CommunityManager manager;
 
     @BeforeEach
     void setUp() {
         zone = new NetworkZone("ZONE-CLI");
-        market = new EnergyMarket();
-        manager = new CommunityManager(zone, market, LocalDateTime.of(2026, 6, 1, 10, 0));
+        manager = new CommunityManager(zone, LocalDateTime.of(2026, 6, 1, 10, 0));
     }
 
     @Test
@@ -43,12 +40,12 @@ class CLITest {
     }
 
     @Test
-    void fullCliWorkflowShouldCreateMembersEquipmentsRunSimulationAndReportKpis() {
+    void fullCliWorkflowShouldCreateRealMembersEquipmentsSwitchPricingRunSimAndReportKpis() {
         String scriptedInput = String.join(System.lineSeparator(),
-                // 1. Create producer member M1
-                "1", "M1", "100", "0.25", "0.10",
-                // 1. Create consumer member M2
-                "1", "M2", "100", "0.25", "0.10",
+                // 1. Create residential producer member M1 with FixedContract
+                "1", "1", "M1", "Dupont House", "10 Rue Verte", "1.0", "100", "1", "0.25", "0.10",
+                // 1. Create professional consumer member M2 with CommunityContract
+                "1", "2", "M2", "Bakery Pro", "20 Ave Nord", "2.5", "300", "3", "0.25", "0.10",
                 // 2. Add SolarPanel to M1
                 "2", "M1", "1", "SP1", "RoofPV", "25", "0.20",
                 // 2. Add WindTurbine to M1
@@ -63,9 +60,13 @@ class CLITest {
                 "2", "M2", "6", "WH1", "Heater", "2", "0.30", "150",
                 // 3. Update environment
                 "3", "0.90", "8.0", "21.0",
+                // 8. Switch pricing strategy to Fixed, then Dynamic, then Auction
+                "8", "1",
+                "8", "3",
+                "8", "2",
                 // 4. Run 1 simulation step
                 "4", "1",
-                // 5. Submit manual offer for M1
+                // 5. Submit manual SELL offer for M1
                 "5", "M1", "SELL", "2.0", "0.15",
                 // 6. Inspect members
                 "6",
@@ -86,10 +87,14 @@ class CLITest {
         assertEquals(3, manager.findMemberById("M1").orElseThrow().getEquipments().size());
         assertEquals(3, manager.findMemberById("M2").orElseThrow().getEquipments().size());
         assertEquals(1, manager.getStepHistory().size());
-        assertTrue(output.contains("Member 'M1' created successfully."));
+        assertTrue(output.contains("Member 'M1' (RESIDENTIAL) created successfully."));
+        assertTrue(output.contains("Member 'M2' (PROFESSIONAL) created successfully."));
         assertTrue(output.contains("Equipment 'SP1' attached to member 'M1'."));
         assertTrue(output.contains("Environment updated:"));
-        assertTrue(output.contains("Offer 'CLI-OFFER-1' submitted to market."));
+        assertTrue(output.contains("Switched to FixedPricing."));
+        assertTrue(output.contains("Switched to DynamicPricing."));
+        assertTrue(output.contains("Switched to AuctionPricing."));
+        assertTrue(output.contains("submitted to market."));
         assertTrue(output.contains("KPIs -> Collective Self-Consumption="));
         assertTrue(output.contains("Exiting AGORA-ENERGIE CLI."));
     }
@@ -99,11 +104,12 @@ class CLITest {
         String scriptedInput = String.join(System.lineSeparator(),
                 "99",
                 "6", // no members yet
-                "1", "M1", "abc", "0.25", "0.10", // invalid balance
+                "1", "1", "M1", "House", "Addr", "1.0", "abc", "1", "0.25", "0.10", // invalid balance
                 "2", "UNKNOWN", // missing member
                 "3", "bad", "5", "20", // invalid weather
                 "4", "0", // invalid step count
                 "5", "UNKNOWN", // offer for missing member
+                "8", "9", // invalid pricing strategy
                 "0"
         ) + System.lineSeparator();
 
@@ -119,5 +125,6 @@ class CLITest {
         assertTrue(output.contains("Error: invalid numeric input."));
         assertTrue(output.contains("Member not found: UNKNOWN"));
         assertTrue(output.contains("Error: steps must be a positive integer."));
+        assertTrue(output.contains("Unknown pricing strategy choice: 9"));
     }
 }

@@ -1,6 +1,6 @@
 package fr.ensta.agoraenergie.model.interfaces;
 
-import fr.ensta.agoraenergie.model.market.Offer;
+import fr.ensta.agoraenergie.market.model.Offer;
 
 /**
  * Behavioral contract for market participants able to propose, accept, and withdraw energy offers.

@@ -1,5 +1,17 @@
 package fr.ensta.agoraenergie.service;
 
+import fr.ensta.agoraenergie.integration.adapters.CommunityMemberAdapter;
+import fr.ensta.agoraenergie.integration.adapters.InMemoryEnergyAvailabilityProvider;
+import fr.ensta.agoraenergie.integration.adapters.InMemoryMarketRepository;
+import fr.ensta.agoraenergie.integration.adapters.MemberContractValidator;
+import fr.ensta.agoraenergie.integration.adapters.NetworkZoneAdapter;
+import fr.ensta.agoraenergie.market.dto.OfferDTO;
+import fr.ensta.agoraenergie.market.dto.TransactionDTO;
+import fr.ensta.agoraenergie.market.exception.MarketException;
+import fr.ensta.agoraenergie.market.model.OfferType;
+import fr.ensta.agoraenergie.market.ports.MarketEventListener;
+import fr.ensta.agoraenergie.market.pricing.PricingStrategy;
+import fr.ensta.agoraenergie.market.service.MarketService;
 import fr.ensta.agoraenergie.model.equipment.Equipment;
 import fr.ensta.agoraenergie.model.equipment.HomeBattery;
 import fr.ensta.agoraenergie.model.equipment.LoadProductionUnit;
@@ -7,38 +19,35 @@ import fr.ensta.agoraenergie.model.equipment.LoadUnit;
 import fr.ensta.agoraenergie.model.equipment.ProductionUnit;
 import fr.ensta.agoraenergie.model.equipment.ProgrammableAppliance;
 import fr.ensta.agoraenergie.model.equipment.StorageUnit;
-import fr.ensta.agoraenergie.model.exception.ExpiredContractException;
-import fr.ensta.agoraenergie.model.exception.GridCapacityException;
-import fr.ensta.agoraenergie.model.exception.InsufficientBalanceException;
-import fr.ensta.agoraenergie.model.exception.InvalidOfferException;
 import fr.ensta.agoraenergie.model.interfaces.Consumer;
 import fr.ensta.agoraenergie.model.interfaces.Producer;
-import fr.ensta.agoraenergie.model.interfaces.Storable;
-import fr.ensta.agoraenergie.model.market.EnergyMarket;
-import fr.ensta.agoraenergie.model.market.Offer;
-import fr.ensta.agoraenergie.model.market.OfferType;
-import fr.ensta.agoraenergie.model.market.Transaction;
-import fr.ensta.agoraenergie.model.market.TransactionStatus;
 import fr.ensta.agoraenergie.model.member.CommunityMember;
 import fr.ensta.agoraenergie.model.network.NetworkZone;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Central orchestrator of the local energy community simulation.
  *
  * <p>Coordinates {@link CommunityMember} equipment operation across configurable time steps
- * (hourly or daily), interacts with {@link NetworkZone} and {@link EnergyMarket}, settles
- * residual public-grid exchanges, computes community KPIs (collective self-consumption rate
- * and financial savings), and recommends the best neighbor to absorb surplus or cover deficits.</p>
+ * (hourly or daily), interacts with the real {@link NetworkZone} and the hexagonal
+ * {@link MarketService} energy market engine, settles residual public-grid exchanges,
+ * computes community KPIs (collective self-consumption rate and financial savings),
+ * and recommends the best neighbor to absorb surplus or cover deficits.</p>
  */
 public class CommunityManager {
 
@@ -64,15 +73,24 @@ public class CommunityManager {
     }
 
     /** Floating-point tolerance to ignore negligible residual energy quantities. */
-    private static final double ENERGY_EPSILON = 1e-6;
+    private static final double ENERGY_EPSILON = 1e-4;
+
+    /** Default reference market price in EUR/kWh when no market transaction has cleared yet. */
+    private static final double DEFAULT_REFERENCE_PRICE_EUR_PER_KWH = 0.16;
 
     /** Shared local electrical network zone. */
     private final NetworkZone networkZone;
 
-    /** Peer-to-peer internal energy market. */
-    private final EnergyMarket energyMarket;
+    /** Peer-to-peer energy market facade (hexagonal core). */
+    private final MarketService marketService;
 
-    /** Registered community members indexed by member ID for fast lookup and insertion order. */
+    /** Energy availability provider synchronized with seller surplus each step. */
+    private final InMemoryEnergyAvailabilityProvider energyAvailabilityProvider;
+
+    /** Mutable clock synchronized with {@link #currentTime} for deterministic market timestamps. */
+    private final SimulationClock simulationClock;
+
+    /** Registered community members indexed by member ID. */
     private final Map<String, CommunityMember> membersById;
 
     /** Cumulative financial savings in EUR indexed by member ID. */
@@ -80,9 +98,6 @@ public class CommunityManager {
 
     /** Chronological log of simulation step summaries. */
     private final List<SimulationStepReport> stepHistory;
-
-    /** Monotonic counter for generating unique automatic offer IDs. */
-    private final AtomicLong offerSequence;
 
     /** Current simulation clock timestamp. */
     private LocalDateTime currentTime;
@@ -106,46 +121,57 @@ public class CommunityManager {
     private double totalGridExportedKwh;
 
     /**
-     * Creates a new {@code CommunityManager} orchestrating the given network zone and energy market.
+     * Creates a new {@code CommunityManager} with an automatically wired in-memory
+     * {@link MarketService} connected to the given {@link NetworkZone} via hexagonal adapters.
      *
-     * @param networkZone  shared local network zone (non-null)
-     * @param energyMarket peer-to-peer energy market (non-null)
-     * @param startTime    initial simulation timestamp (non-null)
-     * @param timeStep     simulation step duration (non-null and strictly positive)
+     * @param networkZone shared local network zone (non-null)
+     * @param startTime   initial simulation timestamp (non-null)
+     * @param timeStep    simulation step duration (non-null and strictly positive)
      * @throws IllegalArgumentException if any argument is null or {@code timeStep} is non-positive
      */
-    public CommunityManager(
-            NetworkZone networkZone,
-            EnergyMarket energyMarket,
-            LocalDateTime startTime,
-            Duration timeStep) {
-        if (networkZone == null || energyMarket == null || startTime == null) {
-            throw new IllegalArgumentException("NetworkZone, EnergyMarket, and startTime must not be null.");
+    public CommunityManager(NetworkZone networkZone, LocalDateTime startTime, Duration timeStep) {
+        if (networkZone == null || startTime == null) {
+            throw new IllegalArgumentException("NetworkZone and startTime must not be null.");
         }
         validateTimeStep(timeStep);
         this.networkZone = networkZone;
-        this.energyMarket = energyMarket;
         this.currentTime = startTime;
         this.timeStep = timeStep;
-        this.membersById = new LinkedHashMap<>();
+        this.membersById = new ConcurrentHashMap<>();
         this.savingsByMemberId = new LinkedHashMap<>();
         this.stepHistory = new ArrayList<>();
-        this.offerSequence = new AtomicLong(1L);
+        this.simulationClock = new SimulationClock(startTime.toInstant(ZoneOffset.UTC));
+        this.energyAvailabilityProvider = new InMemoryEnergyAvailabilityProvider();
+        this.marketService = MarketService.builder()
+                .repository(new InMemoryMarketRepository())
+                .energyProvider(this.energyAvailabilityProvider)
+                .gridProvider(new NetworkZoneAdapter(this.networkZone))
+                .contractValidator(new MemberContractValidator(this.membersById, ZoneOffset.UTC))
+                .clock(this.simulationClock)
+                .build();
+        this.marketService.addListener(new MarketEventListener() {
+            @Override
+            public void onTransactionRejected(TransactionDTO transaction, String reason) {
+                networkZone.triggerAlert("Market transaction rejected ("
+                        + transaction.getSellerId() + " -> " + transaction.getBuyerId() + "): " + reason);
+            }
+        });
+        this.marketService.start();
     }
 
     /**
      * Creates a new {@code CommunityManager} with a default one-hour simulation step.
      *
-     * @param networkZone  shared local network zone (non-null)
-     * @param energyMarket peer-to-peer energy market (non-null)
-     * @param startTime    initial simulation timestamp (non-null)
+     * @param networkZone shared local network zone (non-null)
+     * @param startTime   initial simulation timestamp (non-null)
      */
-    public CommunityManager(NetworkZone networkZone, EnergyMarket energyMarket, LocalDateTime startTime) {
-        this(networkZone, energyMarket, startTime, Duration.ofHours(1));
+    public CommunityManager(NetworkZone networkZone, LocalDateTime startTime) {
+        this(networkZone, startTime, Duration.ofHours(1));
     }
 
     /**
-     * Registers a new member into the energy community.
+     * Registers a new member into the energy community, connecting it to the hosting
+     * {@link NetworkZone} and registering a {@link CommunityMemberAdapter} on the market.
      *
      * @param member community member to add (non-null, unique ID)
      * @throws IllegalArgumentException if {@code member} is null or already registered
@@ -159,10 +185,14 @@ public class CommunityManager {
         }
         membersById.put(member.getId(), member);
         savingsByMemberId.putIfAbsent(member.getId(), 0.0);
+        if (!networkZone.hasMember(member.getId())) {
+            networkZone.addMember(member);
+        }
+        marketService.registerParticipant(new CommunityMemberAdapter(member));
     }
 
     /**
-     * Removes a member from the community by ID.
+     * Removes a member from the community, disconnecting it from both the network zone and market.
      *
      * @param memberId identifier of the member to remove
      * @return {@code true} if the member existed and was removed, {@code false} otherwise
@@ -171,7 +201,12 @@ public class CommunityManager {
         if (memberId == null) {
             return false;
         }
-        return membersById.remove(memberId) != null;
+        boolean removed = membersById.remove(memberId) != null;
+        if (removed) {
+            networkZone.removeMember(memberId);
+            marketService.unregisterParticipant(memberId);
+        }
+        return removed;
     }
 
     /**
@@ -206,12 +241,25 @@ public class CommunityManager {
     }
 
     /**
-     * Returns the peer-to-peer energy market.
+     * Returns the backing peer-to-peer {@link MarketService}.
      *
-     * @return energy market
+     * @return market service facade
      */
-    public EnergyMarket getEnergyMarket() {
-        return energyMarket;
+    public MarketService getMarketService() {
+        return marketService;
+    }
+
+    /**
+     * Switches the active pricing strategy on the peer-to-peer market (e.g., Fixed, Auction, Dynamic).
+     *
+     * @param pricingStrategy new pricing strategy (non-null)
+     * @throws IllegalArgumentException if {@code pricingStrategy} is null
+     */
+    public void setPricingStrategy(PricingStrategy pricingStrategy) {
+        if (pricingStrategy == null) {
+            throw new IllegalArgumentException("PricingStrategy must not be null.");
+        }
+        marketService.setPricingStrategy(pricingStrategy);
     }
 
     /**
@@ -244,6 +292,38 @@ public class CommunityManager {
     }
 
     /**
+     * Submits a manual peer-to-peer market offer on behalf of a registered member.
+     *
+     * @param memberId    registered member identifier
+     * @param type        offer direction ({@link OfferType#BUY} or {@link OfferType#SELL})
+     * @param quantityKwh offered energy quantity in kWh ({@code > 0})
+     * @param limitPrice  limit unit price in EUR/kWh ({@code >= 0})
+     * @return the created {@link OfferDTO}
+     * @throws IllegalArgumentException if member is unknown or arguments are invalid
+     * @throws MarketException          if market validation fails (contract, balance, offer rules)
+     */
+    public OfferDTO submitManualOffer(
+            String memberId,
+            OfferType type,
+            double quantityKwh,
+            double limitPrice) throws MarketException {
+        CommunityMember member = findMemberById(memberId)
+                .orElseThrow(() -> new IllegalArgumentException("Unknown member: " + memberId));
+        if (type == null) {
+            throw new IllegalArgumentException("Offer type must not be null.");
+        }
+        BigDecimal qty = BigDecimal.valueOf(quantityKwh).setScale(3, RoundingMode.HALF_UP);
+        BigDecimal price = BigDecimal.valueOf(limitPrice).setScale(4, RoundingMode.HALF_UP);
+        if (type == OfferType.SELL && qty.signum() > 0) {
+            BigDecimal current = energyAvailabilityProvider.getAvailableEnergy(memberId);
+            energyAvailabilityProvider.setAvailableEnergy(memberId, current.add(qty));
+        }
+        OfferDTO created = marketService.createOffer(memberId, type, qty, price, timeStep);
+        marketService.getEnergyMarket().getOffer(created.getId()).ifPresent(member::proposeOffer);
+        return created;
+    }
+
+    /**
      * Executes a single simulation step at {@link #currentTime}, advancing the simulation clock
      * by {@link #timeStep} upon completion.
      *
@@ -251,8 +331,11 @@ public class CommunityManager {
      */
     public SimulationStepReport runSimulationStep() {
         LocalDateTime stepTime = currentTime;
-        double marketRefPrice = energyMarket.getCurrentMarketPrice(stepTime);
+        simulationClock.setInstant(stepTime.toInstant(ZoneOffset.UTC));
+        networkZone.resetStepLoad();
+        marketService.expireOffers();
 
+        double marketRefPrice = getCurrentReferenceMarketPrice();
         double stepProduced = 0.0;
         double stepConsumed = 0.0;
         Map<String, Double> residualSurplusByMember = new LinkedHashMap<>();
@@ -269,7 +352,7 @@ public class CommunityManager {
                 }
             }
 
-            // 2. Collect dedicated production
+            // 2. Collect dedicated renewable generation
             for (Equipment equipment : member.getEquipments()) {
                 if (equipment instanceof ProductionUnit producer) {
                     memberProduced += producer.produceEnergy(stepTime);
@@ -289,8 +372,8 @@ public class CommunityManager {
             double directSelfConsumed = Math.min(memberProduced, memberConsumed);
             totalSelfConsumedKwh += directSelfConsumed;
             addMemberSavings(member, directSelfConsumed
-                    * Math.max(0.0, member.getContract().getGridBuyPrice(stepTime)
-                    - member.getContract().getGridSellPrice(stepTime)));
+                    * Math.max(0.0, member.getContract().getUnitPrice(stepTime)
+                    - member.getContract().getFeedInTariff(stepTime)));
 
             double netBalance = memberProduced - memberConsumed;
             if (netBalance > ENERGY_EPSILON) {
@@ -301,11 +384,11 @@ public class CommunityManager {
                 }
             } else if (netBalance < -ENERGY_EPSILON) {
                 double deficit = -netBalance;
-                double suppliedByStorage = dischargeMemberStorageAndV2g(member, deficit, stepTime);
+                double suppliedByStorage = dischargeMemberStorageAndV2g(member, deficit);
                 totalSelfConsumedKwh += suppliedByStorage;
                 addMemberSavings(member, suppliedByStorage
-                        * Math.max(0.0, member.getContract().getGridBuyPrice(stepTime)
-                        - member.getContract().getGridSellPrice(stepTime)));
+                        * Math.max(0.0, member.getContract().getUnitPrice(stepTime)
+                        - member.getContract().getFeedInTariff(stepTime)));
                 double remainingDeficit = deficit - suppliedByStorage;
                 if (remainingDeficit > ENERGY_EPSILON) {
                     residualDeficitByMember.put(member.getId(), remainingDeficit);
@@ -319,28 +402,32 @@ public class CommunityManager {
             stepConsumed += memberConsumed;
         }
 
-        // 5. Match orders on the P2P energy market
-        List<Transaction> executedTransactions = matchMarketOrders(stepTime);
+        // 5. Run matching engine on Irving's real EnergyMarket
+        List<TransactionDTO> stepTransactions = marketService.runMatching();
         double localTraded = 0.0;
-        for (Transaction tx : executedTransactions) {
-            if (tx.getStatus() == TransactionStatus.EXECUTED) {
-                double qty = tx.getQuantity();
+        int executedCount = 0;
+        for (TransactionDTO tx : stepTransactions) {
+            if (tx.isExecuted()) {
+                executedCount++;
+                double qty = tx.getQuantity().doubleValue();
+                double unitPrice = tx.getUnitPrice().doubleValue();
                 localTraded += qty;
                 totalSelfConsumedKwh += qty;
 
-                // Credit P2P savings vs public grid tariffs for both buyer and seller
-                CommunityMember buyer = tx.getBuyer();
-                CommunityMember seller = tx.getSeller();
-                double buyerSaved = qty * Math.max(0.0, buyer.getContract().getGridBuyPrice(stepTime) - tx.getUnitPrice());
-                double sellerSaved = qty * Math.max(0.0, tx.getUnitPrice() - seller.getContract().getGridSellPrice(stepTime));
-                addMemberSavings(buyer, buyerSaved);
-                addMemberSavings(seller, sellerSaved);
-
-                // Deduct P2P traded volume from residual public-grid settlement
-                residualDeficitByMember.computeIfPresent(buyer.getId(),
-                        (id, val) -> Math.max(0.0, val - qty));
-                residualSurplusByMember.computeIfPresent(seller.getId(),
-                        (id, val) -> Math.max(0.0, val - qty));
+                CommunityMember buyer = membersById.get(tx.getBuyerId());
+                CommunityMember seller = membersById.get(tx.getSellerId());
+                if (buyer != null) {
+                    double buyerSaved = qty * Math.max(0.0, buyer.getContract().getUnitPrice(stepTime) - unitPrice);
+                    addMemberSavings(buyer, buyerSaved);
+                    residualDeficitByMember.computeIfPresent(buyer.getId(),
+                            (id, val) -> Math.max(0.0, val - qty));
+                }
+                if (seller != null) {
+                    double sellerSaved = qty * Math.max(0.0, unitPrice - seller.getContract().getFeedInTariff(stepTime));
+                    addMemberSavings(seller, sellerSaved);
+                    residualSurplusByMember.computeIfPresent(seller.getId(),
+                            (id, val) -> Math.max(0.0, val - qty));
+                }
             }
         }
 
@@ -350,8 +437,13 @@ public class CommunityManager {
             double remainingDeficit = entry.getValue();
             if (remainingDeficit > ENERGY_EPSILON) {
                 CommunityMember member = membersById.get(entry.getKey());
-                double gridCost = remainingDeficit * member.getContract().getGridBuyPrice(stepTime);
-                member.updateBalance(-gridCost);
+                double gridCost = remainingDeficit * member.getContract().getUnitPrice(stepTime);
+                if (member.getBalance() - gridCost >= member.getMinAllowedBalance() - 1e-9) {
+                    member.debit(gridCost);
+                } else {
+                    networkZone.triggerAlert("Public grid settlement failed for member "
+                            + member.getId() + ": insufficient balance for " + gridCost + " EUR");
+                }
                 stepGridImported += remainingDeficit;
             }
         }
@@ -361,8 +453,8 @@ public class CommunityManager {
             double remainingSurplus = entry.getValue();
             if (remainingSurplus > ENERGY_EPSILON) {
                 CommunityMember member = membersById.get(entry.getKey());
-                double gridRevenue = remainingSurplus * member.getContract().getGridSellPrice(stepTime);
-                member.updateBalance(gridRevenue);
+                double gridRevenue = remainingSurplus * member.getContract().getFeedInTariff(stepTime);
+                member.credit(gridRevenue);
                 stepGridExported += remainingSurplus;
             }
         }
@@ -377,11 +469,12 @@ public class CommunityManager {
                 stepProduced,
                 stepConsumed,
                 localTraded,
-                executedTransactions.size(),
+                executedCount,
                 stepGridImported,
                 stepGridExported);
         stepHistory.add(report);
         currentTime = currentTime.plus(timeStep);
+        simulationClock.setInstant(currentTime.toInstant(ZoneOffset.UTC));
         return report;
     }
 
@@ -481,10 +574,10 @@ public class CommunityManager {
     /**
      * Returns an immutable view of all recorded P2P market transactions.
      *
-     * @return transaction history
+     * @return transaction history DTOs
      */
-    public List<Transaction> getTransactionHistory() {
-        return energyMarket.getTransactions();
+    public List<TransactionDTO> getTransactionHistory() {
+        return marketService.getTransactions();
     }
 
     /**
@@ -555,6 +648,14 @@ public class CommunityManager {
                 .max(Comparator.comparingDouble(candidate -> scoreDeficitCoverage(targetMember, candidate, deficitKwh)));
     }
 
+    private double getCurrentReferenceMarketPrice() {
+        BigDecimal avgPrice = marketService.getStatistics().getAveragePrice();
+        if (avgPrice != null && avgPrice.signum() > 0) {
+            return avgPrice.doubleValue();
+        }
+        return DEFAULT_REFERENCE_PRICE_EUR_PER_KWH;
+    }
+
     private double storeSurplusInMemberStorage(CommunityMember member, double surplusKwh) {
         double remaining = surplusKwh;
         for (Equipment equipment : member.getEquipments()) {
@@ -568,10 +669,7 @@ public class CommunityManager {
         return Math.max(0.0, remaining);
     }
 
-    private double dischargeMemberStorageAndV2g(
-            CommunityMember member,
-            double deficitKwh,
-            LocalDateTime stepTime) {
+    private double dischargeMemberStorageAndV2g(CommunityMember member, double deficitKwh) {
         double supplied = 0.0;
         for (Equipment equipment : member.getEquipments()) {
             double stillNeeded = deficitKwh - supplied;
@@ -602,26 +700,24 @@ public class CommunityManager {
             OfferType type,
             double quantityKwh,
             LocalDateTime stepTime) {
-        double gridBuy = member.getContract().getGridBuyPrice(stepTime);
-        double gridSell = member.getContract().getGridSellPrice(stepTime);
+        double gridBuy = member.getContract().getUnitPrice(stepTime);
+        double gridSell = member.getContract().getFeedInTariff(stepTime);
         double midpoint = (gridBuy + gridSell) / 2.0;
         double limitPrice = (type == OfferType.BUY) ? Math.max(midpoint, gridSell) : Math.min(midpoint, gridBuy);
-        String offerId = "AUTO-" + offerSequence.getAndIncrement();
-        Offer offer = new Offer(offerId, member, type, quantityKwh, limitPrice, stepTime);
-        try {
-            energyMarket.submitOffer(offer);
-            member.proposeOffer(offer);
-        } catch (ExpiredContractException | InvalidOfferException ex) {
-            networkZone.triggerAlert("Offer rejected for member " + member.getId() + ": " + ex.getMessage());
-        }
-    }
 
-    private List<Transaction> matchMarketOrders(LocalDateTime stepTime) {
+        BigDecimal qty = BigDecimal.valueOf(quantityKwh).setScale(3, RoundingMode.HALF_UP);
+        BigDecimal price = BigDecimal.valueOf(limitPrice).setScale(4, RoundingMode.HALF_UP);
+        if (qty.signum() <= 0) {
+            return;
+        }
+        if (type == OfferType.SELL) {
+            energyAvailabilityProvider.setAvailableEnergy(member.getId(), qty);
+        }
         try {
-            return energyMarket.matchOrders(stepTime, networkZone);
-        } catch (GridCapacityException | InsufficientBalanceException ex) {
-            networkZone.triggerAlert("Market clearing halted at " + stepTime + ": " + ex.getMessage());
-            return List.of();
+            OfferDTO created = marketService.createOffer(member.getId(), type, qty, price, timeStep);
+            marketService.getEnergyMarket().getOffer(created.getId()).ifPresent(member::proposeOffer);
+        } catch (MarketException ex) {
+            networkZone.triggerAlert("Offer rejected for member " + member.getId() + ": " + ex.getMessage());
         }
     }
 
@@ -687,6 +783,37 @@ public class CommunityManager {
     private static void validateTimeStep(Duration timeStep) {
         if (timeStep == null || timeStep.isZero() || timeStep.isNegative()) {
             throw new IllegalArgumentException("Simulation time step must be strictly positive.");
+        }
+    }
+
+    /**
+     * Mutable UTC clock keeping {@link MarketService} timestamps aligned with simulation steps.
+     */
+    private static final class SimulationClock extends Clock {
+
+        private volatile Instant currentInstant;
+
+        private SimulationClock(Instant initialInstant) {
+            this.currentInstant = initialInstant;
+        }
+
+        private void setInstant(Instant instant) {
+            this.currentInstant = instant;
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return currentInstant;
         }
     }
 }

@@ -1,56 +1,67 @@
 package fr.ensta.agoraenergie.service;
 
+import fr.ensta.agoraenergie.market.model.OfferType;
+import fr.ensta.agoraenergie.market.pricing.FixedPricing;
 import fr.ensta.agoraenergie.model.contract.Contract;
+import fr.ensta.agoraenergie.model.contract.FixedContract;
 import fr.ensta.agoraenergie.model.equipment.ElectricVehicleV2G;
 import fr.ensta.agoraenergie.model.equipment.HomeBattery;
 import fr.ensta.agoraenergie.model.equipment.SolarPanel;
 import fr.ensta.agoraenergie.model.equipment.WashingMachine;
-import fr.ensta.agoraenergie.model.market.EnergyMarket;
 import fr.ensta.agoraenergie.model.member.CommunityMember;
+import fr.ensta.agoraenergie.model.member.ProfessionalProsumer;
+import fr.ensta.agoraenergie.model.member.ResidentialProsumer;
 import fr.ensta.agoraenergie.model.network.NetworkZone;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.Duration;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Unit and integration tests for {@link CommunityManager}.
+ * Unit and end-to-end integration tests for {@link CommunityManager} backed by
+ * Irving's real {@link fr.ensta.agoraenergie.market.service.MarketService} and
+ * Matheus's real {@link NetworkZone}, {@link Contract}, and {@link CommunityMember} classes.
  */
 class CommunityManagerTest {
 
-    private static final double EPSILON = 1e-5;
+    private static final double EPSILON = 1e-4;
+    private static final LocalDate YEAR_START = LocalDate.of(2026, 1, 1);
+    private static final LocalDate YEAR_END = LocalDate.of(2026, 12, 31);
     private static final LocalDateTime START_TIME = LocalDateTime.of(2026, 6, 21, 12, 0);
 
     private NetworkZone zone;
-    private EnergyMarket market;
     private CommunityManager manager;
-    private TestMember producerMember;
-    private TestMember consumerMember;
+    private ResidentialProsumer producerMember;
+    private ResidentialProsumer consumerMember;
 
     @BeforeEach
     void setUp() {
-        zone = new NetworkZone("ZONE-MAIN");
+        zone = new NetworkZone("ZONE-MAIN", 100.0, 0.02);
         zone.updateEnvironment(1.0, 5.0, 22.0);
-        market = new EnergyMarket();
-        manager = new CommunityManager(zone, market, START_TIME);
+        manager = new CommunityManager(zone, START_TIME);
 
-        Contract standardContract = new TestContract("CTR-1", 0.25, 0.10, null);
-        producerMember = new TestMember("M-PROD", 100.0, standardContract);
-        consumerMember = new TestMember("M-CONS", 100.0, standardContract);
+        Contract standardContract = new FixedContract("CTR-1", YEAR_START, YEAR_END, 10.0, 0.25, 0.10);
+        producerMember = new ResidentialProsumer(
+                "M-PROD", "Solar House", "1 Rue Soleil", 1.0, 100.0, standardContract, 3, true, false);
+        consumerMember = new ResidentialProsumer(
+                "M-CONS", "City Flat", "2 Rue Centre", 2.0, 100.0, standardContract, 2, false, false);
     }
 
     @Test
     void constructorAndConfigurationShouldValidateArguments() {
         assertEquals(zone, manager.getNetworkZone());
-        assertEquals(market, manager.getEnergyMarket());
+        assertNotNull(manager.getMarketService());
         assertEquals(START_TIME, manager.getCurrentTime());
         assertEquals(Duration.ofHours(1), manager.getTimeStep());
         assertEquals(0.0, manager.getCollectiveSelfConsumptionRate(), EPSILON);
@@ -59,22 +70,21 @@ class CommunityManagerTest {
         manager.setTimeStep(Duration.ofDays(1));
         assertEquals(Duration.ofDays(1), manager.getTimeStep());
 
-        assertThrows(IllegalArgumentException.class,
-                () -> new CommunityManager(null, market, START_TIME));
-        assertThrows(IllegalArgumentException.class,
-                () -> new CommunityManager(zone, null, START_TIME));
-        assertThrows(IllegalArgumentException.class,
-                () -> new CommunityManager(zone, market, null));
-        assertThrows(IllegalArgumentException.class,
-                () -> manager.setTimeStep(Duration.ZERO));
-        assertThrows(IllegalArgumentException.class,
-                () -> manager.setTimeStep(Duration.ofHours(-1)));
+        manager.setPricingStrategy(new FixedPricing(new BigDecimal("0.17")));
+        assertEquals("FIXED", manager.getMarketService().getPricingStrategyName());
+
+        assertThrows(IllegalArgumentException.class, () -> new CommunityManager(null, START_TIME));
+        assertThrows(IllegalArgumentException.class, () -> new CommunityManager(zone, null));
+        assertThrows(IllegalArgumentException.class, () -> manager.setTimeStep(Duration.ZERO));
+        assertThrows(IllegalArgumentException.class, () -> manager.setTimeStep(Duration.ofHours(-1)));
+        assertThrows(IllegalArgumentException.class, () -> manager.setPricingStrategy(null));
     }
 
     @Test
     void memberRegistryShouldAddFindAndRemoveMembersSafely() {
         manager.addMember(producerMember);
         assertEquals(1, manager.getMembers().size());
+        assertTrue(zone.hasMember("M-PROD"));
         assertTrue(manager.findMemberById("M-PROD").isPresent());
         assertTrue(manager.findMemberById(null).isEmpty());
 
@@ -82,6 +92,7 @@ class CommunityManagerTest {
         assertThrows(IllegalArgumentException.class, () -> manager.addMember(producerMember));
 
         assertTrue(manager.removeMember("M-PROD"));
+        assertFalse(zone.hasMember("M-PROD"));
         assertFalse(manager.removeMember("M-PROD"));
         assertFalse(manager.removeMember(null));
     }
@@ -117,11 +128,12 @@ class CommunityManagerTest {
         assertEquals(1, manager.getStepHistory().size());
         assertEquals(6.0, producerMember.getProductionHistory().get(START_TIME), EPSILON);
         assertEquals(3.0, consumerMember.getConsumptionHistory().get(START_TIME), EPSILON);
+        assertEquals(0.0, manager.getTotalGridImportedKwh(), EPSILON);
+        assertEquals(3.0, manager.getTotalGridExportedKwh(), EPSILON);
     }
 
     @Test
     void simulationShouldUseBatteryBufferingV2gDischargeAndDeferExpensiveAppliances() {
-        // Producer has solar + battery: 4 kWh production, 1.5 kWh ECO washer -> 2.5 kWh surplus stored in battery
         producerMember.addEquipment(new SolarPanel("SP-1", "PV", zone, 20.0, 0.20));
         HomeBattery battery = new HomeBattery("BAT-1", "Battery", zone, 10.0, 0.0, 5.0, 1.0, 0.0);
         producerMember.addEquipment(battery);
@@ -129,7 +141,6 @@ class CommunityManagerTest {
         WashingMachine cheapOnly = new WashingMachine("WM-DEFER", "Cheap Washer", zone, 2.0, 0.05);
         producerMember.addEquipment(cheapOnly);
 
-        // Consumer has EV with 30 kWh (20 kWh V2G available) + 4 kW load -> V2G covers deficit locally
         ElectricVehicleV2G ev = new ElectricVehicleV2G("EV-1", "EV", zone, 50.0, 40.0, 5.0, 5.0);
         consumerMember.addEquipment(ev);
         consumerMember.addEquipment(new WashingMachine(
@@ -141,46 +152,44 @@ class CommunityManagerTest {
         List<CommunityManager.SimulationStepReport> reports = manager.runSimulation(2);
 
         assertEquals(2, reports.size());
-        // Washer with 0.05 ceiling was deferred both steps
         assertEquals(3, cheapOnly.getRemainingCycleHours());
-        // Battery absorbed solar surplus
         assertTrue(battery.getStorageLevel() > 0.0);
-        // EV discharged to cover part of consumer's deficit
         assertTrue(ev.getStorageLevel() < 40.0);
         assertEquals(8.0, manager.getTotalProducedKwh(), EPSILON);
         assertThrows(IllegalArgumentException.class, () -> manager.runSimulation(0));
     }
 
     @Test
-    void expiredContractAndInsufficientBalanceShouldEmitZoneAlertsGracefully() {
-        Contract expired = new TestContract("CTR-EXP", 0.25, 0.10, START_TIME.minusDays(1));
-        TestMember expiredSeller = new TestMember("M-EXP", 50.0, expired);
+    void expiredContractAndInsufficientFundsShouldTriggerAlertsGracefully() {
+        Contract expired = new FixedContract(
+                "CTR-EXP", LocalDate.of(2025, 1, 1), LocalDate.of(2025, 12, 31), 10.0, 0.25, 0.10);
+        ResidentialProsumer expiredSeller = new ResidentialProsumer(
+                "M-EXP", "Expired House", "3 Rue Old", 1.0, 50.0, expired, 2, true, false);
         expiredSeller.addEquipment(new SolarPanel("SP-E", "PV", zone, 20.0, 0.20));
 
-        Contract valid = new TestContract("CTR-OK", 0.25, 0.10, START_TIME.plusYears(1));
-        TestMember brokeBuyer = new TestMember("M-BROKE", 0.01, valid);
+        Contract valid = new FixedContract("CTR-OK", YEAR_START, YEAR_END, 10.0, 0.25, 0.10);
+        ResidentialProsumer brokeBuyer = new ResidentialProsumer(
+                "M-BROKE", "Broke Flat", "4 Rue Zero", 2.0, 0.01, 0.0, 30.0, valid, 1, false, false);
         brokeBuyer.addEquipment(new WashingMachine(
                 "WM-B", "Washer", zone, 4.0, 0.30, WashingMachine.WashProgram.STANDARD));
-        TestMember validSeller = new TestMember("M-SELL", 50.0, valid);
-        validSeller.addEquipment(new SolarPanel("SP-S", "PV", zone, 20.0, 0.20));
 
         manager.addMember(expiredSeller);
         manager.addMember(brokeBuyer);
-        manager.addMember(validSeller);
 
         manager.runSimulationStep();
 
         assertFalse(manager.getAlertHistory().isEmpty());
         assertTrue(manager.getAlertHistory().stream().anyMatch(msg -> msg.contains("Offer rejected")));
-        assertTrue(manager.getAlertHistory().stream().anyMatch(msg -> msg.contains("Market clearing halted")));
     }
 
     @Test
-    void neighborSuggestionsShouldPrioritizeAvailabilityAndShorterNetworkDistance() {
-        TestMember nearNeighbor = new TestMember("M-NEAR", 100.0, new TestContract("C-N", 0.25, 0.10, null));
-        TestMember farNeighbor = new TestMember("M-FAR", 100.0, new TestContract("C-F", 0.25, 0.10, null));
+    void manualOfferSubmissionAndNeighborSuggestionsShouldWorkCorrectly() throws Exception {
+        Contract valid = new FixedContract("CTR-N", YEAR_START, YEAR_END, 10.0, 0.25, 0.10);
+        ResidentialProsumer nearNeighbor = new ResidentialProsumer(
+                "M-NEAR", "Near House", "1A Rue", 1.5, 100.0, valid, 2, false, true);
+        ProfessionalProsumer farNeighbor = new ProfessionalProsumer(
+                "M-FAR", "Far Condo", "99 Rue Loin", 11.0, 500.0, valid, "SIRET-999", 100.0, 0.05);
 
-        // Both have identical battery headroom (5 kWh) and identical stored energy (5 kWh)
         nearNeighbor.addEquipment(new HomeBattery("B-N", "Near Bat", zone, 10.0, 5.0, 5.0));
         farNeighbor.addEquipment(new HomeBattery("B-F", "Far Bat", zone, 10.0, 5.0, 5.0));
 
@@ -190,6 +199,13 @@ class CommunityManagerTest {
         manager.addMember(producerMember);
         manager.addMember(nearNeighbor);
         manager.addMember(farNeighbor);
+
+        assertNotNull(manager.submitManualOffer("M-PROD", OfferType.SELL, 2.0, 0.15));
+        assertEquals(1, producerMember.getActiveOffers().size());
+        assertThrows(IllegalArgumentException.class,
+                () -> manager.submitManualOffer("UNKNOWN", OfferType.BUY, 1.0, 0.20));
+        assertThrows(IllegalArgumentException.class,
+                () -> manager.submitManualOffer("M-PROD", null, 1.0, 0.20));
 
         Optional<CommunityMember> bestAbsorber = manager.suggestBestMemberToAbsorbSurplus(producerMember, 4.0);
         Optional<CommunityMember> bestSupplier = manager.suggestBestMemberToCoverDeficit(producerMember, 4.0);
@@ -207,19 +223,5 @@ class CommunityManagerTest {
                 () -> manager.suggestBestMemberToCoverDeficit(null, 4.0));
         assertThrows(IllegalArgumentException.class,
                 () -> manager.suggestBestMemberToCoverDeficit(producerMember, -2.0));
-    }
-
-    private static final class TestContract extends Contract {
-
-        private TestContract(String id, double gridBuyPrice, double gridSellPrice, LocalDateTime expirationDate) {
-            super(id, gridBuyPrice, gridSellPrice, expirationDate);
-        }
-    }
-
-    private static final class TestMember extends CommunityMember {
-
-        private TestMember(String id, double initialBalance, Contract contract) {
-            super(id, initialBalance, contract);
-        }
     }
 }

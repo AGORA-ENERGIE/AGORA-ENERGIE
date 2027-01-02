@@ -1,6 +1,16 @@
 package fr.ensta.agoraenergie.cli;
 
+import fr.ensta.agoraenergie.market.dto.OfferDTO;
+import fr.ensta.agoraenergie.market.dto.TransactionDTO;
+import fr.ensta.agoraenergie.market.exception.MarketException;
+import fr.ensta.agoraenergie.market.model.OfferType;
+import fr.ensta.agoraenergie.market.pricing.AuctionPricing;
+import fr.ensta.agoraenergie.market.pricing.DynamicPricing;
+import fr.ensta.agoraenergie.market.pricing.FixedPricing;
+import fr.ensta.agoraenergie.model.contract.CommunityContract;
 import fr.ensta.agoraenergie.model.contract.Contract;
+import fr.ensta.agoraenergie.model.contract.FixedContract;
+import fr.ensta.agoraenergie.model.contract.VariableContract;
 import fr.ensta.agoraenergie.model.equipment.ElectricVehicleV2G;
 import fr.ensta.agoraenergie.model.equipment.Equipment;
 import fr.ensta.agoraenergie.model.equipment.HomeBattery;
@@ -8,18 +18,16 @@ import fr.ensta.agoraenergie.model.equipment.SolarPanel;
 import fr.ensta.agoraenergie.model.equipment.WashingMachine;
 import fr.ensta.agoraenergie.model.equipment.WaterHeater;
 import fr.ensta.agoraenergie.model.equipment.WindTurbine;
-import fr.ensta.agoraenergie.model.exception.ExpiredContractException;
-import fr.ensta.agoraenergie.model.exception.InvalidOfferException;
-import fr.ensta.agoraenergie.model.market.EnergyMarket;
-import fr.ensta.agoraenergie.model.market.Offer;
-import fr.ensta.agoraenergie.model.market.OfferType;
-import fr.ensta.agoraenergie.model.market.Transaction;
 import fr.ensta.agoraenergie.model.member.CommunityMember;
+import fr.ensta.agoraenergie.model.member.ProfessionalProsumer;
+import fr.ensta.agoraenergie.model.member.ResidentialProsumer;
 import fr.ensta.agoraenergie.model.network.NetworkZone;
 import fr.ensta.agoraenergie.service.CommunityManager;
 
 import java.io.PrintStream;
+import java.math.BigDecimal;
 import java.time.Duration;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Locale;
@@ -27,11 +35,12 @@ import java.util.Optional;
 import java.util.Scanner;
 
 /**
- * Interactive console interface (CLI) for validating the AGORA-ENERGIE business logic.
+ * Interactive console interface (CLI) for validating the unified AGORA-ENERGIE domain logic.
  *
- * <p>Allows creating community members and attaching energy equipment, configuring weather
- * conditions and simulation step granularity, executing simulation steps, submitting manual
- * peer-to-peer market offers, and inspecting balances, histories, alerts, and KPIs.</p>
+ * <p>Allows creating real residential/professional community members with fixed, variable,
+ * or community contracts, attaching all energy equipment types, configuring weather conditions
+ * and market pricing strategies, executing simulation steps, submitting manual peer-to-peer
+ * market offers, and inspecting balances, histories, alerts, and KPIs.</p>
  */
 public class CLI {
 
@@ -43,9 +52,6 @@ public class CLI {
 
     /** Output stream used to render menus and reports. */
     private final PrintStream out;
-
-    /** Counter used to generate unique manual offer identifiers. */
-    private int manualOfferCounter;
 
     /**
      * Creates a new CLI bound to the specified {@link CommunityManager}, input scanner, and output stream.
@@ -62,7 +68,6 @@ public class CLI {
         this.manager = manager;
         this.scanner = scanner;
         this.out = out;
-        this.manualOfferCounter = 1;
     }
 
     /**
@@ -73,9 +78,8 @@ public class CLI {
     public static void main(String[] args) {
         NetworkZone zone = new NetworkZone("ZONE-LOCAL-1");
         zone.updateEnvironment(0.75, 6.5, 20.0);
-        EnergyMarket market = new EnergyMarket();
         CommunityManager manager = new CommunityManager(
-                zone, market, LocalDateTime.of(2026, 6, 1, 8, 0), Duration.ofHours(1));
+                zone, LocalDateTime.of(2026, 6, 1, 8, 0), Duration.ofHours(1));
         try (Scanner scanner = new Scanner(System.in)) {
             CLI cli = new CLI(manager, scanner, System.out);
             cli.run();
@@ -102,11 +106,12 @@ public class CLI {
                 case "5" -> handleSubmitOffer();
                 case "6" -> handleInspectMembers();
                 case "7" -> handleInspectMarketAndKpis();
+                case "8" -> handleSwitchPricingStrategy();
                 case "0" -> {
                     out.println("Exiting AGORA-ENERGIE CLI. Goodbye!");
                     running = false;
                 }
-                default -> out.println("Invalid option. Please choose a number between 0 and 7.");
+                default -> out.println("Invalid option. Please choose a number between 0 and 8.");
             }
         }
     }
@@ -114,7 +119,8 @@ public class CLI {
     private void printMenu() {
         out.println();
         out.println("Current time: " + manager.getCurrentTime()
-                + " | Step: " + manager.getTimeStep().toHours() + "h");
+                + " | Step: " + manager.getTimeStep().toHours() + "h"
+                + " | Pricing: " + manager.getMarketService().getPricingStrategyName());
         out.println("1. Create community member");
         out.println("2. Add equipment to member");
         out.println("3. Update network environmental conditions");
@@ -122,28 +128,55 @@ public class CLI {
         out.println("5. Submit manual P2P market offer");
         out.println("6. View member balances, equipment & histories");
         out.println("7. View market, alerts, KPIs & neighbor suggestions");
+        out.println("8. Change market pricing strategy");
         out.println("0. Exit");
         out.print("Select option: ");
     }
 
     private void handleCreateMember() {
+        out.print("Member type [1] Residential [2] Professional: ");
+        String memberType = readLineTrimmed();
         out.print("Member ID: ");
         String memberId = readLineTrimmed();
+        out.print("Member name: ");
+        String memberName = readLineTrimmed();
+        out.print("Address: ");
+        String address = readLineTrimmed();
+        out.print("Network position (km): ");
+        Double positionKm = readDouble();
         out.print("Initial balance (EUR): ");
         Double balance = readDouble();
-        out.print("Grid buy price (EUR/kWh, e.g. 0.25): ");
+        out.print("Contract type [1] Fixed [2] Variable [3] Community: ");
+        String contractType = readLineTrimmed();
+        out.print("Unit/base buy price (EUR/kWh, e.g. 0.25): ");
         Double buyPrice = readDouble();
-        out.print("Grid sell price (EUR/kWh, e.g. 0.10): ");
+        out.print("Feed-in sell price (EUR/kWh, e.g. 0.10): ");
         Double sellPrice = readDouble();
-        if (balance == null || buyPrice == null || sellPrice == null) {
+        if (positionKm == null || balance == null || buyPrice == null || sellPrice == null) {
             out.println("Error: invalid numeric input.");
             return;
         }
         try {
-            Contract contract = new CliStandardContract("CTR-" + memberId, buyPrice, sellPrice);
-            CommunityMember member = new CliCommunityMember(memberId, balance, contract);
+            LocalDate start = manager.getCurrentTime().toLocalDate().minusDays(1);
+            LocalDate end = start.plusYears(1);
+            Contract contract = switch (contractType) {
+                case "1" -> new FixedContract("CTR-" + memberId, start, end, 10.0, buyPrice, sellPrice);
+                case "2" -> new VariableContract(
+                        "CTR-" + memberId, start, end, 12.0, buyPrice, Math.max(0.01, buyPrice * 0.6), 0.5);
+                case "3" -> new CommunityContract(
+                        "CTR-" + memberId, start, end, 8.0, buyPrice, 0.15, sellPrice, 0.02);
+                default -> throw new IllegalArgumentException("Unknown contract type: " + contractType);
+            };
+            CommunityMember member = switch (memberType) {
+                case "1" -> new ResidentialProsumer(
+                        memberId, memberName, address, positionKm, balance, contract, 3, true, false);
+                case "2" -> new ProfessionalProsumer(
+                        memberId, memberName, address, positionKm, balance, contract,
+                        "SIRET-" + memberId, 200.0, 0.05);
+                default -> throw new IllegalArgumentException("Unknown member type: " + memberType);
+            };
             manager.addMember(member);
-            out.println("Member '" + memberId + "' created successfully.");
+            out.println("Member '" + memberId + "' (" + member.getMemberType() + ") created successfully.");
         } catch (IllegalArgumentException ex) {
             out.println("Error creating member: " + ex.getMessage());
         }
@@ -244,10 +277,14 @@ public class CLI {
             out.println("Error: invalid numeric input.");
             return;
         }
-        manager.getNetworkZone().updateEnvironment(sunlight, wind, temp);
-        out.printf(Locale.ROOT,
-                "Environment updated: sunlight=%.2f kW/m2, wind=%.2f m/s, temp=%.1f C%n",
-                sunlight, wind, temp);
+        try {
+            manager.getNetworkZone().updateEnvironment(sunlight, wind, temp);
+            out.printf(Locale.ROOT,
+                    "Environment updated: sunlight=%.2f kW/m2, wind=%.2f m/s, temp=%.1f C%n",
+                    sunlight, wind, temp);
+        } catch (IllegalArgumentException ex) {
+            out.println("Error updating environment: " + ex.getMessage());
+        }
     }
 
     private void handleRunSimulation() {
@@ -274,8 +311,7 @@ public class CLI {
     private void handleSubmitOffer() {
         out.print("Member ID: ");
         String memberId = readLineTrimmed();
-        Optional<CommunityMember> memberOpt = manager.findMemberById(memberId);
-        if (memberOpt.isEmpty()) {
+        if (manager.findMemberById(memberId).isEmpty()) {
             out.println("Member not found: " + memberId);
             return;
         }
@@ -291,12 +327,9 @@ public class CLI {
         }
         try {
             OfferType offerType = OfferType.valueOf(typeRaw);
-            String offerId = "CLI-OFFER-" + (manualOfferCounter++);
-            Offer offer = new Offer(offerId, memberOpt.get(), offerType, qty, price, manager.getCurrentTime());
-            manager.getEnergyMarket().submitOffer(offer);
-            memberOpt.get().proposeOffer(offer);
-            out.println("Offer '" + offerId + "' submitted to market.");
-        } catch (IllegalArgumentException | InvalidOfferException | ExpiredContractException ex) {
+            OfferDTO created = manager.submitManualOffer(memberId, offerType, qty, price);
+            out.println("Offer '" + created.getId() + "' submitted to market.");
+        } catch (IllegalArgumentException | MarketException ex) {
             out.println("Offer rejected: " + ex.getMessage());
         }
     }
@@ -309,10 +342,12 @@ public class CLI {
         }
         for (CommunityMember member : members) {
             out.printf(Locale.ROOT,
-                    "Member %s | Balance=%.2f EUR | Savings=%.2f EUR | Equipments=%d | ProdSteps=%d | ConsSteps=%d%n",
+                    "Member %s (%s) | Balance=%.2f EUR | Savings=%.2f EUR | Contract=%s | Equipments=%d | ProdSteps=%d | ConsSteps=%d%n",
                     member.getId(),
+                    member.getMemberType(),
                     member.getBalance(),
                     manager.getMemberSavings(member.getId()),
+                    member.getContract().getContractType(),
                     member.getEquipments().size(),
                     member.getProductionHistory().size(),
                     member.getConsumptionHistory().size());
@@ -326,18 +361,40 @@ public class CLI {
                 manager.getTotalCommunitySavings(),
                 manager.getTotalProducedKwh(),
                 manager.getTotalConsumedKwh());
-        out.println("Pending offers: " + manager.getEnergyMarket().getOrderBook().size());
-        List<Transaction> txs = manager.getTransactionHistory();
-        out.println("Executed transactions: " + txs.size());
-        for (Transaction tx : txs) {
-            out.printf(Locale.ROOT, "  TX %s -> %s : %.2f kWh @ %.3f EUR/kWh (%s)%n",
-                    tx.getSeller().getId(), tx.getBuyer().getId(),
-                    tx.getQuantity(), tx.getUnitPrice(), tx.getStatus());
+        out.println("Pricing strategy: " + manager.getMarketService().getPricingStrategyDescription());
+        out.println("Pending offers: " + manager.getMarketService().getActiveOffers().size());
+        List<TransactionDTO> txs = manager.getTransactionHistory();
+        out.println("Recorded transactions: " + txs.size());
+        for (TransactionDTO tx : txs) {
+            out.println("  TX " + tx);
         }
         List<String> alerts = manager.getAlertHistory();
         out.println("Network alerts: " + alerts.size());
         for (String alert : alerts) {
             out.println("  ALERT: " + alert);
+        }
+    }
+
+    private void handleSwitchPricingStrategy() {
+        out.println("Pricing strategy: [1] Fixed (0.16 EUR/kWh) [2] Auction (midpoint) [3] Dynamic");
+        out.print("Choose strategy: ");
+        String choice = readLineTrimmed();
+        switch (choice) {
+            case "1" -> {
+                manager.setPricingStrategy(new FixedPricing(new BigDecimal("0.16")));
+                out.println("Switched to FixedPricing.");
+            }
+            case "2" -> {
+                manager.setPricingStrategy(new AuctionPricing(new BigDecimal("0.5")));
+                out.println("Switched to AuctionPricing.");
+            }
+            case "3" -> {
+                manager.setPricingStrategy(new DynamicPricing(
+                        new BigDecimal("0.18"), new BigDecimal("0.5"),
+                        new BigDecimal("0.10"), new BigDecimal("0.30")));
+                out.println("Switched to DynamicPricing.");
+            }
+            default -> out.println("Unknown pricing strategy choice: " + choice);
         }
     }
 
@@ -368,19 +425,5 @@ public class CLI {
             throw new IllegalArgumentException("Invalid numeric value.");
         }
         return value;
-    }
-
-    private static final class CliStandardContract extends Contract {
-
-        private CliStandardContract(String id, double gridBuyPrice, double gridSellPrice) {
-            super(id, gridBuyPrice, gridSellPrice, null);
-        }
-    }
-
-    private static final class CliCommunityMember extends CommunityMember {
-
-        private CliCommunityMember(String id, double initialBalance, Contract contract) {
-            super(id, initialBalance, contract);
-        }
     }
 }

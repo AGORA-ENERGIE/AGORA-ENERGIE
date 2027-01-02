@@ -3,7 +3,7 @@ package fr.ensta.agoraenergie.model.member;
 import fr.ensta.agoraenergie.model.contract.Contract;
 import fr.ensta.agoraenergie.model.equipment.Equipment;
 import fr.ensta.agoraenergie.model.interfaces.Negotiable;
-import fr.ensta.agoraenergie.model.market.Offer;
+import fr.ensta.agoraenergie.market.model.Offer;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;

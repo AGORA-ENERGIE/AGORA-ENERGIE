@@ -134,20 +134,6 @@ public abstract class Contract {
     }
 
     /**
-     * Checks whether this contract is expired at the specified timestamp.
-     *
-     * @param instant the reference timestamp to check (non-null)
-     * @return {@code true} if the date of {@code instant} is strictly after {@code endDate}
-     * @throws IllegalArgumentException if {@code instant} is null
-     */
-    public boolean isExpired(LocalDateTime instant) {
-        if (instant == null) {
-            throw new IllegalArgumentException("Reference instant must not be null.");
-        }
-        return isExpired(instant.toLocalDate());
-    }
-
-    /**
      * Checks whether this contract is active and valid on the specified date.
      *
      * @param date the reference date to check (non-null)

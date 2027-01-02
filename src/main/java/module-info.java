@@ -19,4 +19,6 @@ module fr.ensta.agoraenergie {
     exports fr.ensta.agoraenergie.model.network;
     exports fr.ensta.agoraenergie.model.market;
     exports fr.ensta.agoraenergie.model.exception;
+    exports fr.ensta.agoraenergie.service;
+    exports fr.ensta.agoraenergie.cli;
 }
